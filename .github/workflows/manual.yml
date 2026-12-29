@@ -35,14 +35,12 @@ jobs:
 
       - name: Setup Android SDK
         uses: android-actions/setup-android@v3
+        with:
+          accept-sdk-license: true
 
-      - name: Install Android SDK packages & accept licenses
+      - name: Install Android SDK packages
         run: |
-          mkdir -p "$ANDROID_HOME/licenses"
-          printf "\n8933bad16c5a18b6e39d4b613887d4f3ab91e5d9\n" > "$ANDROID_HOME/licenses/android-sdk-license"
-          printf "\n84828464c9fd86400d30c5e7b21ff7c5d7ad7d47\n" > "$ANDROID_HOME/licenses/android-sdk-preview-license"
-          yes | sdkmanager --licenses >/dev/null || true
-          sdkmanager --install "platform-tools" "platforms;android-36" "build-tools;36.0.0"
+          sdkmanager --install "platform-tools" "platforms;android-35" "build-tools;35.0.0"
 
       - name: Install dependencies
         run: |
