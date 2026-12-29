@@ -1,58 +1,70 @@
-
-name: Android APK Build and Report
+name: KD Code Android APK Build
 
 on:
-  workflow_dispatch:
   push:
-    branches:
-      - main
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
 
 jobs:
-  build:
+  build-apk:
+    name: Build KD-Code Android APK
     runs-on: ubuntu-latest
-
+    timeout-minutes: 45
     steps:
-      - name: Checkout Project
+      - name: Checkout source
         uses: actions/checkout@v4
 
       - name: Setup Node.js
         uses: actions/setup-node@v4
         with:
-          node-version: 20
+          node-version: 22
+          cache: npm
 
-      - name: Setup Java
+      - name: Setup Java (JDK 17)
         uses: actions/setup-java@v4
         with:
           distribution: temurin
-          java-version: 17
+          java-version: '17'
 
-      - name: Install Dependencies
-        run: npm install
-
-      - name: Setup Android
+      - name: Setup Android SDK
         uses: android-actions/setup-android@v3
 
-      - name: Build APK
+      - name: Install Android SDK packages & accept licenses
         run: |
-          cd android
-          chmod +x gradlew
-          ./gradlew assembleRelease
+          yes | sdkmanager --licenses >/dev/null || true
+          sdkmanager --install "platform-tools" "platforms;android-36" "build-tools;36.0.0"
 
-      - name: Upload APK
-        if: success()
+      - name: Install dependencies
+        run: |
+          if [ -f package-lock.json ]; then
+            npm ci
+          else
+            npm install
+          fi
+
+      - name: Verify Expo config & backend files
+        run: |
+          npx expo config --type public
+          ls -la src/lib supabase/migrations
+
+      - name: Generate native Android project (Expo Prebuild)
+        env:
+          EXPO_NO_TELEMETRY: 1
+        run: npx expo prebuild --platform android --non-interactive
+
+      - name: Build Debug APK with Gradle
+        working-directory: android
+        run: |
+          chmod +x gradlew
+          ./gradlew --no-daemon assembleDebug
+
+      - name: Upload APK artifact
         uses: actions/upload-artifact@v4
         with:
-          name: KD-Code-Android-APK
-          path: android/app/build/outputs/apk/release/*.apk
-
-      - name: Build Report
-        if: always()
-        run: |
-          echo "===== KD CODE BUILD REPORT ====="
-          echo "Date: $(date)"
-          echo "Build Status: ${{ job.status }}"
-          echo "Repository: ${{ github.repository }}"
-          echo "Branch: ${{ github.ref_name }}"
-          echo "Workflow: ${{ github.workflow }}"
-          echo "================================"
-
+          name: KD-Code-APK
+          path: android/app/build/outputs/apk/debug/app-debug.apk
+          if-no-files-found: error
+          retention-days: 7
