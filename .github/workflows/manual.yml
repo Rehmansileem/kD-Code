@@ -1,87 +1,150 @@
+
 name: KD Code Android APK Build
 
 on:
-  push:
-    branches: [main]
   workflow_dispatch:
+  push:
+    branches:
+      - main
 
 permissions:
   contents: read
 
+concurrency:
+  group: kd-code-android-apk-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   build-apk:
-    name: Build KD-Code Android APK
+    name: Build KD Code Android APK
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 60
+
     steps:
-      - name: Checkout source
+      - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Verify root package.json
+      - name: Check required project archive
+        shell: bash
         run: |
-          ls -la
-          test -f package.json
+          set -euo pipefail
+          test -f KD-Code-Expo-Android-APK-Build-Package.zip || {
+            echo "::error::KD-Code-Expo-Android-APK-Build-Package.zip was not found in the repository root."
+            exit 1
+          }
 
-      - name: Setup Node.js
+      - name: Extract and locate Expo project
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/kd-code-source"
+          unzip -q KD-Code-Expo-Android-APK-Build-Package.zip -d "$RUNNER_TEMP/kd-code-source"
+
+          APP_CONFIG="$(find "$RUNNER_TEMP/kd-code-source" -type f \( -name app.json -o -name app.config.js -o -name app.config.ts \) -print -quit)"
+          if [ -n "$APP_CONFIG" ]; then
+            PROJECT_DIR="$(dirname "$APP_CONFIG")"
+          else
+            PROJECT_DIR="$(find "$RUNNER_TEMP/kd-code-source" -type f -name package.json -print -quit | xargs -r dirname)"
+          fi
+
+          if [ -z "${PROJECT_DIR:-}" ] || [ ! -f "$PROJECT_DIR/package.json" ]; then
+            echo "::error::The ZIP does not contain a usable Expo project (package.json plus Expo app configuration)."
+            echo "Files found in archive:"
+            find "$RUNNER_TEMP/kd-code-source" -maxdepth 4 -type f | head -200
+            exit 1
+          fi
+
+          echo "KD_CODE_PROJECT_DIR=$PROJECT_DIR" >> "$GITHUB_ENV"
+          echo "Using Expo project directory: $PROJECT_DIR"
+          ls -la "$PROJECT_DIR"
+
+      - name: Set up Node.js
         uses: actions/setup-node@v4
         with:
-          node-version: 22
+          node-version: '22'
 
-      - name: Setup Java (JDK 17)
+      - name: Set up Java
         uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: '17'
 
-      - name: Setup Android SDK
+      - name: Set up Android SDK
         uses: android-actions/setup-android@v3
         with:
-          accept-sdk-license: true
+          packages: platform-tools
+          accept-android-sdk-licenses: true
 
-      - name: Install Android SDK packages
+      - name: Install Android SDK build packages
+        shell: bash
         run: |
-          sdkmanager --install "platform-tools" "platforms;android-35" "build-tools;35.0.0"
+          set -euo pipefail
+          sdkmanager --install \
+            "platforms;android-36" \
+            "build-tools;36.0.0" \
+            "platform-tools"
+          yes | sdkmanager --licenses >/dev/null || true
 
-      - name: Install dependencies
+      - name: Install app dependencies
+        working-directory: ${{ env.KD_CODE_PROJECT_DIR }}
+        shell: bash
         run: |
+          set -euo pipefail
           if [ -f package-lock.json ]; then
-            npm ci
+            npm ci --no-audit --no-fund
           else
-            npm install
+            npm install --no-audit --no-fund
           fi
 
-      - name: Generate .env from GitHub Secrets
+      - name: Configure Supabase public app settings
+        working-directory: ${{ env.KD_CODE_PROJECT_DIR }}
         env:
           EXPO_PUBLIC_SUPABASE_URL: ${{ secrets.EXPO_PUBLIC_SUPABASE_URL }}
           EXPO_PUBLIC_SUPABASE_ANON_KEY: ${{ secrets.EXPO_PUBLIC_SUPABASE_ANON_KEY }}
-          EXPO_PUBLIC_AI_API_URL: ${{ secrets.EXPO_PUBLIC_AI_API_URL }}
-          EXPO_PUBLIC_AI_API_KEY: ${{ secrets.EXPO_PUBLIC_AI_API_KEY }}
+        shell: bash
         run: |
-          cat <<EOF > .env
-          EXPO_PUBLIC_SUPABASE_URL=${EXPO_PUBLIC_SUPABASE_URL}
-          EXPO_PUBLIC_SUPABASE_ANON_KEY=${EXPO_PUBLIC_SUPABASE_ANON_KEY}
-          EXPO_PUBLIC_AI_API_URL=${EXPO_PUBLIC_AI_API_URL}
-          EXPO_PUBLIC_AI_API_KEY=${EXPO_PUBLIC_AI_API_KEY}
-          EOF
+          set -euo pipefail
+          {
+            echo "EXPO_PUBLIC_SUPABASE_URL=$EXPO_PUBLIC_SUPABASE_URL"
+            echo "EXPO_PUBLIC_SUPABASE_ANON_KEY=$EXPO_PUBLIC_SUPABASE_ANON_KEY"
+          } > .env
 
-      - name: Verify Expo config
+      - name: Run project checks when available
+        working-directory: ${{ env.KD_CODE_PROJECT_DIR }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if node -e "const p=require('./package.json'); process.exit(p.scripts && p.scripts.typecheck ? 0 : 1)"; then
+            npm run typecheck
+          fi
+          if [ -f tests/plugins.test.mjs ] && node -e "const p=require('./package.json'); process.exit(p.scripts && p.scripts['test:plugins'] ? 0 : 1)"; then
+            npm run test:plugins
+          fi
+
+      - name: Validate Expo configuration
+        working-directory: ${{ env.KD_CODE_PROJECT_DIR }}
+        env:
+          EXPO_NO_TELEMETRY: '1'
         run: npx expo config --type public
 
-      - name: Generate native Android project (Expo Prebuild)
+      - name: Generate Android project
+        working-directory: ${{ env.KD_CODE_PROJECT_DIR }}
         env:
-          EXPO_NO_TELEMETRY: 1
-        run: npx expo prebuild --platform android --non-interactive
+          EXPO_NO_TELEMETRY: '1'
+        run: npx expo prebuild --platform android --non-interactive --clean
 
-      - name: Build Debug APK with Gradle
-        working-directory: android
+      - name: Build APK
+        working-directory: ${{ env.KD_CODE_PROJECT_DIR }}/android
+        shell: bash
         run: |
+          set -euo pipefail
           chmod +x gradlew
-          ./gradlew --no-daemon assembleDebug
+          ./gradlew --no-daemon --stacktrace assembleDebug
 
       - name: Upload APK artifact
         uses: actions/upload-artifact@v4
         with:
-          name: KD-Code-APK
-          path: android/app/build/outputs/apk/debug/app-debug.apk
+          name: KD-Code-Android-Debug-APK
+          path: ${{ env.KD_CODE_PROJECT_DIR }}/android/app/build/outputs/apk/debug/app-debug.apk
           if-no-files-found: error
           retention-days: 7
