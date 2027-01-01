@@ -24,43 +24,43 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Find and extract KD Code project
+      - name: Check fixed project archive
         shell: bash
         run: |
           set -euo pipefail
-
-          ARCHIVE="$(find . -maxdepth 1 -type f -name '*.van' -print -quit)"
-
-          if [ -z "$ARCHIVE" ]; then
-            echo "::error::No .van archive found in repository root."
+          test -f KD-Code-Expo-Android-APK-Build-Package-Fixed.van || {
+            echo "::error::Fixed project archive not found."
             exit 1
-          fi
+          }
 
-          echo "Archive found: $ARCHIVE"
-
+      - name: Extract and locate Expo project
+        shell: bash
+        run: |
+          set -euo pipefail
           mkdir -p "$RUNNER_TEMP/kd-code-source"
-          unzip -q "$ARCHIVE" -d "$RUNNER_TEMP/kd-code-source"
+          unzip -q KD-Code-Expo-Android-APK-Build-Package-Fixed.van -d "$RUNNER_TEMP/kd-code-source"
 
           APP_CONFIG="$(find "$RUNNER_TEMP/kd-code-source" -type f \( -name app.json -o -name app.config.js -o -name app.config.ts \) -print -quit)"
-
           if [ -n "$APP_CONFIG" ]; then
             PROJECT_DIR="$(dirname "$APP_CONFIG")"
           else
             PACKAGE_JSON="$(find "$RUNNER_TEMP/kd-code-source" -type f -name package.json -print -quit)"
-            if [ -z "$PACKAGE_JSON" ]; then
-              echo "::error::package.json not found."
-              exit 1
-            fi
             PROJECT_DIR="$(dirname "$PACKAGE_JSON")"
           fi
 
-          test -f "$PROJECT_DIR/package.json"
+          if [ -z "${PROJECT_DIR:-}" ] || [ ! -f "$PROJECT_DIR/package.json" ]; then
+            echo "::error::Expo project not found."
+            exit 1
+          fi
+
           echo "KD_CODE_PROJECT_DIR=$PROJECT_DIR" >> "$GITHUB_ENV"
 
       - name: Set up Node.js
         uses: actions/setup-node@v4
         with:
           node-version: '22'
+          cache: npm
+          cache-dependency-path: ${{ env.KD_CODE_PROJECT_DIR }}/package-lock.json
 
       - name: Set up Java
         uses: actions/setup-java@v4
@@ -72,122 +72,77 @@ jobs:
         uses: android-actions/setup-android@v3
         with:
           packages: platform-tools
+          accept-android-sdk-licenses: true
 
-      - name: Install Android SDK platforms
-        shell: bash
+      - name: Install Android SDK build packages
         run: |
           set -euo pipefail
-
-          SDKMANAGER="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
-
-          if [ ! -x "$SDKMANAGER" ]; then
-            SDKMANAGER="$(find "$ANDROID_HOME/cmdline-tools" -type f -name sdkmanager | head -n 1)"
-          fi
-
-          if [ -z "$SDKMANAGER" ] || [ ! -x "$SDKMANAGER" ]; then
-            echo "::error::Android sdkmanager not found."
-            exit 1
-          fi
-
-          yes | "$SDKMANAGER" --licenses || true
-
-          "$SDKMANAGER" --install \
-            "platform-tools" \
-            "platforms;android-35" \
+          sdkmanager --install \
             "platforms;android-36" \
-            "build-tools;35.0.0" \
-            "build-tools;36.0.0"
+            "build-tools;36.0.0" \
+            "platform-tools"
+          yes | sdkmanager --licenses >/dev/null || true
 
-      - name: Install project dependencies
-        shell: bash
-        run: |
-          set -euo pipefail
-          cd "$KD_CODE_PROJECT_DIR"
-          npm ci --no-audit --no-fund
+      - name: Install app dependencies
+        working-directory: ${{ env.KD_CODE_PROJECT_DIR }}
+        run: npm ci --no-audit --no-fund
 
-      - name: Configure Supabase
-        shell: bash
+      - name: Apply optional Supabase settings
+        working-directory: ${{ env.KD_CODE_PROJECT_DIR }}
         env:
           EXPO_PUBLIC_SUPABASE_URL: ${{ secrets.EXPO_PUBLIC_SUPABASE_URL }}
           EXPO_PUBLIC_SUPABASE_ANON_KEY: ${{ secrets.EXPO_PUBLIC_SUPABASE_ANON_KEY }}
+        shell: bash
         run: |
           set -euo pipefail
-          cd "$KD_CODE_PROJECT_DIR"
-
           if [ -n "$EXPO_PUBLIC_SUPABASE_URL" ] && [ -n "$EXPO_PUBLIC_SUPABASE_ANON_KEY" ]; then
             {
               printf 'EXPO_PUBLIC_SUPABASE_URL=%s\n' "$EXPO_PUBLIC_SUPABASE_URL"
               printf 'EXPO_PUBLIC_SUPABASE_ANON_KEY=%s\n' "$EXPO_PUBLIC_SUPABASE_ANON_KEY"
             } > .env
-          elif [ -s .env ]; then
-            echo "Using existing project .env."
           else
-            echo "::error::Supabase configuration is missing."
-            exit 1
+            test -s .env || {
+              echo "::error::Supabase configuration missing."
+              exit 1
+            }
+            echo "Keeping existing project .env."
           fi
 
       - name: Run TypeScript checks
-        shell: bash
-        run: |
-          set -euo pipefail
-          cd "$KD_CODE_PROJECT_DIR"
-          npm run typecheck
+        working-directory: ${{ env.KD_CODE_PROJECT_DIR }}
+        run: npm run typecheck
 
-      - name: Run application tests
-        shell: bash
-        run: |
-          set -euo pipefail
-          cd "$KD_CODE_PROJECT_DIR"
-          npx --yes tsx tests/logic.test.ts
+      - name: Run application logic tests
+        working-directory: ${{ env.KD_CODE_PROJECT_DIR }}
+        run: npx --yes tsx tests/logic.test.ts
 
-      - name: Run plugin tests
-        shell: bash
-        run: |
-          set -euo pipefail
-          cd "$KD_CODE_PROJECT_DIR"
-          npm run test:plugins
+      - name: Run plugin authorization tests
+        working-directory: ${{ env.KD_CODE_PROJECT_DIR }}
+        run: npm run test:plugins
 
       - name: Validate Expo configuration
-        shell: bash
+        working-directory: ${{ env.KD_CODE_PROJECT_DIR }}
         env:
           EXPO_NO_TELEMETRY: '1'
-        run: |
-          set -euo pipefail
-          cd "$KD_CODE_PROJECT_DIR"
-          npx expo config --type public
+        run: npx expo config --type public
 
       - name: Generate Android project
-        shell: bash
+        working-directory: ${{ env.KD_CODE_PROJECT_DIR }}
         env:
           EXPO_NO_TELEMETRY: '1'
+        run: npx expo prebuild --platform android --non-interactive --clean
+
+      - name: Build APK
+        working-directory: ${{ env.KD_CODE_PROJECT_DIR }}/android
         run: |
           set -euo pipefail
-          cd "$KD_CODE_PROJECT_DIR"
-          npx expo prebuild --platform android --non-interactive --clean
-
-      - name: Build Android APK
-        shell: bash
-        run: |
-          set -euo pipefail
-          cd "$KD_CODE_PROJECT_DIR/android"
-
           chmod +x gradlew
           ./gradlew --no-daemon --stacktrace assembleDebug
 
-          APK="$KD_CODE_PROJECT_DIR/android/app/build/outputs/apk/debug/app-debug.apk"
-
-          if [ ! -f "$APK" ]; then
-            echo "::error::APK file was not generated."
-            exit 1
-          fi
-
-          mkdir -p "$RUNNER_TEMP/kd-code-apk"
-          cp "$APK" "$RUNNER_TEMP/kd-code-apk/KD-Code-debug.apk"
-
-      - name: Upload Android APK
+      - name: Upload APK artifact
         uses: actions/upload-artifact@v4
         with:
           name: KD-Code-Android-Debug-APK
-          path: ${{ runner.temp }}/kd-code-apk/KD-Code-debug.apk
+          path: ${{ env.KD_CODE_PROJECT_DIR }}/android/app/build/outputs/apk/debug/app-debug.apk
           if-no-files-found: error
           retention-days: 7
